@@ -16,6 +16,15 @@ export const TransferQueueDrawer: React.FC = () => {
   const setTransfers = useAppStore((s) => s.setTransfers)
   const environments = useAppStore((s) => s.environments)
 
+  React.useEffect(() => {
+    if (!show) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShow(false)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [show, setShow])
+
   if (!show) return null
 
   const envName = (id: string) => environments.find((e) => e.id === id)?.name || id
@@ -103,7 +112,7 @@ export const TransferQueueDrawer: React.FC = () => {
                   <div className="h-1.5 w-full overflow-hidden rounded-full bg-black/30">
                     <div
                       className="h-full transition-all duration-150"
-                      style={{ width: `${pct}%`, backgroundColor: 'var(--st-accent-strong)' }}
+                      style={{ width: `${pct}%`, backgroundColor: 'var(--st-accent)' }}
                     />
                   </div>
                 )}

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 import * as monaco from 'monaco-editor'
 import { Allotment } from 'allotment'
 import {
+  AlertTriangle,
   ArrowLeft,
   ArrowLeftRight,
   ArrowRight,
@@ -9,6 +10,7 @@ import {
   GitCompare,
   ListTree,
   Loader2,
+  RefreshCw,
   Save,
   Search,
   Settings,
@@ -62,6 +64,8 @@ const MonacoPane: React.FC<MonacoPaneProps> = ({ tab, group }) => {
   const editorFontSize = useAppStore((s) => s.editorFontSize)
   const updateTabContent = useAppStore((s) => s.updateTabContent)
   const saveTab = useAppStore((s) => s.saveTab)
+  const retryLoadTab = useAppStore((s) => s.retryLoadTab)
+  const dismissDiskChanged = useAppStore((s) => s.dismissDiskChanged)
   const clearPendingPosition = useAppStore((s) => s.clearPendingPosition)
   const setCursorInfo = useAppStore((s) => s.setCursorInfo)
   const setEditorFocusGroup = useAppStore((s) => s.setEditorFocusGroup)
@@ -296,6 +300,22 @@ const MonacoPane: React.FC<MonacoPaneProps> = ({ tab, group }) => {
     }
   }, [tab?.id, tab?.loading, tab?.isBinary, tab?.error, tab?.readOnly, tab?.pendingPosition, isDiff])
 
+  // Seamless external disk-sync update (e.g. when `agy` or `git` modifies a clean open file!):
+  // updates the Monaco buffer while preserving exact cursor & scroll viewport!
+  useEffect(() => {
+    if (!tab || isDiff || tab.loading || tab.isBinary || tab.error || tab.isDirty) return
+    const ed = editorRef.current
+    if (!ed) return
+    const uri = tabModelUri(tab.envId, tab.path)
+    const model = monaco.editor.getModel(uri)
+    if (!model || model.getValue() === tab.content) return
+    const viewState = ed.saveViewState()
+    model.setValue(tab.content)
+    if (viewState) {
+      ed.restoreViewState(viewState)
+    }
+  }, [tab?.savedContent, tab?.mtimeMs, tab?.id, isDiff])
+
   const handleDropFile = (e: React.DragEvent) => {
     const raw = e.dataTransfer.getData('application/x-multiplex-entry')
     if (!raw) return
@@ -340,6 +360,35 @@ const MonacoPane: React.FC<MonacoPaneProps> = ({ tab, group }) => {
           }}
         >
           Read-only · {tab.encoding || 'non-UTF-8'} file (saving would corrupt it)
+        </div>
+      )}
+
+      {/* External modification conflict banner (only shown when tab ALSO has unsaved local edits) */}
+      {tab && tab.diskChanged && tab.isDirty && !tab.loading && !tab.isDiff && (
+        <div
+          className="absolute left-4 top-2 z-20 flex items-center gap-2 rounded border px-2.5 py-1 text-[11.5px] shadow-xl"
+          style={{
+            backgroundColor: 'rgba(30, 26, 18, 0.95)',
+            borderColor: 'var(--st-dirty)',
+            color: 'var(--st-text)'
+          }}
+        >
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--st-dirty)' }} />
+          <span>File changed on disk while you have unsaved edits.</span>
+          <button
+            onClick={() => void retryLoadTab(tab.id)}
+            className="rounded px-2 py-0.5 text-[11px] font-medium text-[#111]"
+            style={{ backgroundColor: 'var(--st-dirty)' }}
+          >
+            Reload from Disk
+          </button>
+          <button
+            onClick={() => dismissDiskChanged(tab.id)}
+            className="rounded px-1.5 py-0.5 text-[11px] hover:bg-white/10"
+            style={{ color: 'var(--st-text-dim)' }}
+          >
+            Keep Mine
+          </button>
         </div>
       )}
 
@@ -676,19 +725,39 @@ export const EditorWorkbench: React.FC = () => {
   const navForwardStack = useAppStore((s) => s.navForwardStack)
   const setActiveTab = useAppStore((s) => s.setActiveTab)
   const closeTab = useAppStore((s) => s.closeTab)
+  const closeOtherTabs = useAppStore((s) => s.closeOtherTabs)
+  const closeSavedTabs = useAppStore((s) => s.closeSavedTabs)
+  const closeAllTabs = useAppStore((s) => s.closeAllTabs)
+  const retryLoadTab = useAppStore((s) => s.retryLoadTab)
   const saveTab = useAppStore((s) => s.saveTab)
   const openDiffTab = useAppStore((s) => s.openDiffTab)
+  const setEditorColumns = useAppStore((s) => s.setEditorColumns)
+  const openFile = useAppStore((s) => s.openFile)
+  const createTerminalTab = useAppStore((s) => s.createTerminalTab)
+  const addToast = useAppStore((s) => s.addToast)
   const navigateBack = useAppStore((s) => s.navigateBack)
   const navigateForward = useAppStore((s) => s.navigateForward)
 
   const [showDiffPicker, setShowDiffPicker] = useState(false)
+  const [tabMenu, setTabMenu] = useState<{ x: number; y: number; tab: EditorTab } | null>(null)
+  const tabStripRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
-    if (!showDiffPicker) return
-    const close = () => setShowDiffPicker(false)
+    if (!showDiffPicker && !tabMenu) return
+    const close = () => {
+      setShowDiffPicker(false)
+      setTabMenu(null)
+    }
     window.addEventListener('click', close)
     return () => window.removeEventListener('click', close)
-  }, [showDiffPicker])
+  }, [showDiffPicker, tabMenu])
+
+  // Auto-scroll active editor tab into view when navigating across many open files
+  useEffect(() => {
+    if (!activeTabId || !tabStripRef.current) return
+    const activeEl = tabStripRef.current.querySelector('[data-active-tab="true"]') as HTMLElement | null
+    activeEl?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }, [activeTabId])
 
   const primaryTab = tabs.find((t) => t.id === activeTabId) || null
   const secondaryTab = tabs.find((t) => t.id === secondaryTabId) || null
@@ -714,7 +783,7 @@ export const EditorWorkbench: React.FC = () => {
         className="flex h-[36px] shrink-0 items-end justify-between pr-2"
         style={{ backgroundColor: 'var(--st-tabbar)' }}
       >
-        <div className="flex h-full flex-1 items-end overflow-x-auto pl-1.5">
+        <div ref={tabStripRef} className="flex h-full flex-1 items-end overflow-x-auto pl-1.5">
           {tabs.map((tab) => {
             const isPrimary = tab.id === activeTabId
             const isSecondary = editorColumns === 2 && tab.id === secondaryTabId
@@ -724,9 +793,15 @@ export const EditorWorkbench: React.FC = () => {
             return (
               <div
                 key={tab.id}
+                data-active-tab={isActive ? 'true' : undefined}
                 onClick={() => setActiveTab(tab.id)}
                 onAuxClick={(e) => {
                   if (e.button === 1) closeTab(tab.id)
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  setTabMenu({ x: e.clientX, y: e.clientY, tab })
                 }}
                 className={`st3-tab group shrink-0 max-w-[260px] gap-1.5 ${isActive ? 'st3-tab-active' : ''}`}
                 title={`${env?.name || tab.envId}:${tab.path}`}
@@ -833,6 +908,23 @@ export const EditorWorkbench: React.FC = () => {
             </button>
           )}
 
+          {/* Reload Active File from Disk */}
+          {focusedTab && !focusedTab.isDiff && (
+            <button
+              onClick={() => {
+                if (focusedTab.isDirty && !window.confirm(`Discard unsaved changes in "${focusedTab.name}" and reload from disk?`)) {
+                  return
+                }
+                void retryLoadTab(focusedTab.id)
+              }}
+              title="Reload File from Disk"
+              className="rounded p-1 hover:bg-white/10"
+              style={{ color: focusedTab.diskChanged ? 'var(--st-dirty)' : 'var(--st-text-dim)' }}
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${focusedTab.loading ? 'animate-spin' : ''}`} />
+            </button>
+          )}
+
           {focusedTab && !focusedTab.isDiff && focusedTab.isDirty && (
             <button
               onClick={() => void saveTab(focusedTab.id)}
@@ -907,6 +999,105 @@ export const EditorWorkbench: React.FC = () => {
 
         <SymbolReferencesOverlay />
       </div>
+
+      {/* Editor Tab Right-Click Context Menu */}
+      {tabMenu && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="fixed z-50 min-w-[205px] rounded-md border py-1 shadow-2xl text-[12px] select-none"
+          style={{
+            left: Math.min(tabMenu.x, window.innerWidth - 220),
+            top: Math.min(tabMenu.y, window.innerHeight - 290),
+            backgroundColor: 'var(--st-panel)',
+            borderColor: 'var(--st-border-light)',
+            color: 'var(--st-text)'
+          }}
+        >
+          <button
+            onClick={() => {
+              closeTab(tabMenu.tab.id)
+              setTabMenu(null)
+            }}
+            className="flex w-full items-center justify-between px-3 py-1.5 text-left hover:bg-white/10"
+          >
+            <span>Close</span>
+            <span className="font-mono text-[11px] opacity-60">⌘W</span>
+          </button>
+          <button
+            onClick={() => {
+              closeOtherTabs(tabMenu.tab.id)
+              setTabMenu(null)
+            }}
+            className="flex w-full items-center justify-between px-3 py-1.5 text-left hover:bg-white/10"
+          >
+            <span>Close Others</span>
+          </button>
+          <button
+            onClick={() => {
+              closeSavedTabs()
+              setTabMenu(null)
+            }}
+            className="flex w-full items-center justify-between px-3 py-1.5 text-left hover:bg-white/10"
+          >
+            <span>Close Saved</span>
+          </button>
+          <button
+            onClick={() => {
+              closeAllTabs()
+              setTabMenu(null)
+            }}
+            className="flex w-full items-center justify-between px-3 py-1.5 text-left hover:bg-white/10"
+          >
+            <span>Close All</span>
+          </button>
+          {!tabMenu.tab.isDiff && (
+            <>
+              <div className="my-1 border-t" style={{ borderColor: 'var(--st-border)' }} />
+              <button
+                onClick={() => {
+                  if (!tabMenu.tab.isDirty || window.confirm(`Discard unsaved changes in "${tabMenu.tab.name}" and reload?`)) {
+                    void retryLoadTab(tabMenu.tab.id)
+                  }
+                  setTabMenu(null)
+                }}
+                className="flex w-full items-center justify-between px-3 py-1.5 text-left hover:bg-white/10"
+              >
+                <span>Reload from Disk</span>
+              </button>
+              <button
+                onClick={() => {
+                  setEditorColumns(2)
+                  void openFile(tabMenu.tab.envId, tabMenu.tab.path, undefined, 1)
+                  setTabMenu(null)
+                }}
+                className="flex w-full items-center justify-between px-3 py-1.5 text-left hover:bg-white/10"
+              >
+                <span>Open in Column 2</span>
+              </button>
+              <button
+                onClick={() => {
+                  const dir = tabMenu.tab.path.slice(0, tabMenu.tab.path.lastIndexOf('/')) || '/'
+                  void createTerminalTab(tabMenu.tab.envId, { cwd: dir })
+                  setTabMenu(null)
+                }}
+                className="flex w-full items-center justify-between px-3 py-1.5 text-left hover:bg-white/10"
+              >
+                <span>New Terminal Tab Here</span>
+              </button>
+              <button
+                onClick={() => {
+                  window.multiplex.writeClipboardText(tabMenu.tab.path)
+                  addToast('info', 'Copied file path')
+                  setTabMenu(null)
+                }}
+                className="flex w-full items-center justify-between px-3 py-1.5 text-left hover:bg-white/10"
+              >
+                <span>Copy Path</span>
+              </button>
+            </>
+          )}
+        </div>
+      )}
     </div>
   )
 }

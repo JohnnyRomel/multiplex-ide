@@ -195,6 +195,7 @@ export class OpenSshSftpPool {
     )
 
     const entries: FileEntry[] = []
+    const symlinkIndices: number[] = []
     for (const item of rawList) {
       const name: string = item.filename
       if (name === '.' || name === '..') continue
@@ -202,16 +203,11 @@ export class OpenSshSftpPool {
       const mode: number = attrs.mode ?? 0
       const fileType = mode & 0o170000
       const isSymlink = fileType === 0o120000
-      let isDirectory = fileType === 0o040000
+      const isDirectory = fileType === 0o040000
       const fullPath = path.posix.join(remoteDir, name)
 
       if (isSymlink) {
-        try {
-          const targetStats = await this.stat(env, fullPath)
-          isDirectory = targetStats.isDirectory()
-        } catch {
-          isDirectory = false
-        }
+        symlinkIndices.push(entries.length)
       }
 
       entries.push({
@@ -224,6 +220,23 @@ export class OpenSshSftpPool {
         mtimeMs: (attrs.mtime ?? 0) * 1000,
         permissions: formatModePermissions(mode)
       })
+    }
+
+    // Resolve symlink targets concurrently in bounded batches of 16 (avoids N × RTT sequential stall!)
+    const SYMLINK_BATCH = 16
+    for (let i = 0; i < symlinkIndices.length; i += SYMLINK_BATCH) {
+      const slice = symlinkIndices.slice(i, i + SYMLINK_BATCH)
+      await Promise.all(
+        slice.map(async (entryIdx) => {
+          const ent = entries[entryIdx]
+          try {
+            const targetStats = await this.stat(env, ent.path)
+            ent.isDirectory = targetStats.isDirectory()
+          } catch {
+            ent.isDirectory = false
+          }
+        })
+      )
     }
 
     return entries.sort((a, b) => {

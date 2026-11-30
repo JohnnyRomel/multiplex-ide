@@ -69,6 +69,9 @@ export interface EditorTab {
   /** Set for non-UTF-8 files: shown decoded but never saved back (would corrupt the bytes) */
   readOnly?: boolean
   encoding?: string
+  mtimeMs?: number
+  size?: number
+  diskChanged?: boolean
   pendingPosition?: { line: number; column: number }
   isDiff?: boolean
   diffOriginal?: {
@@ -392,6 +395,12 @@ interface AppState {
   clearPendingPosition: (tabId: string) => void
   saveTab: (tabId: string) => Promise<boolean>
   closeTab: (tabId: string, force?: boolean) => void
+  closeOtherTabs: (keepTabId: string) => void
+  closeSavedTabs: () => void
+  closeAllTabs: () => void
+  closeTabsForDeletedPath: (envId: string, deletedPath: string) => void
+  syncOpenTabsWithDisk: () => Promise<void>
+  dismissDiskChanged: (tabId: string) => void
   pushNavLocation: (loc: NavLocation) => void
   navigateBack: (currentLoc?: NavLocation) => Promise<void>
   navigateForward: (currentLoc?: NavLocation) => Promise<void>
@@ -1500,6 +1509,9 @@ export const useAppStore = create<AppState>((set, get) => ({
                 isBinary: res.isBinary,
                 readOnly: res.readOnly,
                 encoding: res.encoding,
+                mtimeMs: res.mtimeMs,
+                size: res.size,
+                diskChanged: false,
                 loading: false,
                 error: undefined
               }
@@ -1534,6 +1546,9 @@ export const useAppStore = create<AppState>((set, get) => ({
                 isBinary: res.isBinary,
                 readOnly: res.readOnly,
                 encoding: res.encoding,
+                mtimeMs: res.mtimeMs,
+                size: res.size,
+                diskChanged: false,
                 loading: false,
                 error: undefined
               }
@@ -1670,10 +1685,20 @@ export const useAppStore = create<AppState>((set, get) => ({
     const task = (async () => {
       try {
         await window.multiplex.writeFile(tab.envId, tab.path, written)
+        const updatedStat = await window.multiplex.statFile(tab.envId, tab.path).catch(() => null)
         set((s) => ({
           tabs: s.tabs.map((t) =>
             // Only mark what was actually written as saved; keystrokes typed during the save stay dirty
-            t.id === tabId ? { ...t, savedContent: written, isDirty: t.content !== written } : t
+            t.id === tabId
+              ? {
+                  ...t,
+                  savedContent: written,
+                  isDirty: t.content !== written,
+                  mtimeMs: updatedStat?.mtimeMs ?? t.mtimeMs,
+                  size: updatedStat?.size ?? t.size,
+                  diskChanged: false
+                }
+              : t
           )
         }))
         const isCfg = get().configPath && tab.path === get().configPath
@@ -1711,6 +1736,121 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
     })
   },
+
+  closeOtherTabs: (keepTabId) => {
+    const dirtyOthers = get().tabs.filter((t) => t.id !== keepTabId && t.isDirty && !t.isDiff)
+    if (dirtyOthers.length > 0) {
+      if (!window.confirm(`Close ${dirtyOthers.length} other tab(s) with unsaved changes?`)) return
+    }
+    set((s) => {
+      const nextTabs = s.tabs.filter((t) => t.id === keepTabId)
+      return {
+        tabs: nextTabs,
+        activeTabId: keepTabId,
+        secondaryTabId: keepTabId
+      }
+    })
+  },
+
+  closeSavedTabs: () =>
+    set((s) => {
+      const nextTabs = s.tabs.filter((t) => t.isDirty)
+      const fallback = nextTabs[0]?.id ?? null
+      return {
+        tabs: nextTabs,
+        activeTabId: nextTabs.some((t) => t.id === s.activeTabId) ? s.activeTabId : fallback,
+        secondaryTabId: nextTabs.some((t) => t.id === s.secondaryTabId) ? s.secondaryTabId : fallback
+      }
+    }),
+
+  closeAllTabs: () => {
+    const dirty = get().tabs.filter((t) => t.isDirty && !t.isDiff)
+    if (dirty.length > 0) {
+      if (!window.confirm(`Close all tabs and discard unsaved changes in ${dirty.length} file(s)?`)) return
+    }
+    set({ tabs: [], activeTabId: null, secondaryTabId: null })
+  },
+
+  closeTabsForDeletedPath: (envId, deletedPath) =>
+    set((s) => {
+      const matchesDeleted = (p: string) => p === deletedPath || p.startsWith(deletedPath + '/')
+      const nextTabs = s.tabs.filter((t) => !(t.envId === envId && !t.isDiff && matchesDeleted(t.path)))
+      if (nextTabs.length === s.tabs.length) return s
+      const fallback = nextTabs[nextTabs.length - 1]?.id ?? null
+      return {
+        tabs: nextTabs,
+        activeTabId: nextTabs.some((t) => t.id === s.activeTabId) ? s.activeTabId : fallback,
+        secondaryTabId: nextTabs.some((t) => t.id === s.secondaryTabId) ? s.secondaryTabId : fallback
+      }
+    }),
+
+  syncOpenTabsWithDisk: async () => {
+    const s = get()
+    const visibleIds = Array.from(
+      new Set([s.activeTabId, s.editorColumns === 2 ? s.secondaryTabId : null].filter(Boolean) as string[])
+    )
+    if (visibleIds.length === 0) return
+
+    await Promise.all(
+      visibleIds.map(async (tabId) => {
+        if (savesInFlight.has(tabId)) return
+        const tab = get().tabs.find((t) => t.id === tabId)
+        if (!tab || tab.isDiff || tab.loading || tab.isBinary || tab.error || tab.mtimeMs === undefined) return
+        const env = get().environments.find((e) => e.id === tab.envId)
+        if (!env || (env.kind === 'ssh' && env.status !== 'connected')) return
+
+        try {
+          const st = await window.multiplex.statFile(tab.envId, tab.path)
+          if (st.isDirectory) return
+          const changed = st.mtimeMs !== tab.mtimeMs || st.size !== tab.size
+          if (!changed) return
+
+          // Re-check latest state before applying update
+          if (savesInFlight.has(tabId)) return
+          const latest = get().tabs.find((t) => t.id === tabId)
+          if (!latest || latest.mtimeMs !== tab.mtimeMs) return
+
+          if (latest.isDirty) {
+            if (!latest.diskChanged) {
+              set((state) => ({
+                tabs: state.tabs.map((t) =>
+                  t.id === tabId ? { ...t, mtimeMs: st.mtimeMs, size: st.size, diskChanged: true } : t
+                )
+              }))
+            }
+            return
+          }
+
+          // Clean tab changed externally (e.g. `agy` or `git` in terminal!): reload seamlessly!
+          const fresh = await window.multiplex.readFile(tab.envId, tab.path)
+          if (savesInFlight.has(tabId)) return
+          set((state) => ({
+            tabs: state.tabs.map((t) => {
+              if (t.id !== tabId || t.isDirty || savesInFlight.has(tabId)) return t
+              return {
+                ...t,
+                content: fresh.content,
+                savedContent: fresh.content,
+                isBinary: fresh.isBinary,
+                readOnly: fresh.readOnly,
+                encoding: fresh.encoding,
+                mtimeMs: fresh.mtimeMs,
+                size: fresh.size,
+                diskChanged: false
+              }
+            })
+          }))
+        } catch {
+          // ignore transient stat errors or deleted temp files
+        }
+      })
+    )
+  },
+
+  dismissDiskChanged: (tabId) =>
+    set((s) => ({
+      tabs: s.tabs.map((t) => (t.id === tabId ? { ...t, diskChanged: false } : t))
+    })),
 
   pushNavLocation: (loc) =>
     set((s) => {

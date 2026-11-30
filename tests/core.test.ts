@@ -23,6 +23,7 @@ import {
   stripEraseScrollback
 } from '../src/main/terminal/terminalManager'
 import { UnifiedVfs, decodeTextBuffer } from '../src/main/fs/vfs'
+import { OpenSshSftpPool } from '../src/main/fs/sftpClient'
 import { TransferManager } from '../src/main/fs/transferManager'
 import { SearchManager, parseGrepLine, parseRgJsonLine, scoreQuickOpenCandidate } from '../src/main/search/searchManager'
 import { enhancedCppLanguage, enhancedPythonLanguage, enhancedShellLanguage } from '../src/shared/syntaxGrammars'
@@ -958,5 +959,81 @@ describe('Lightweight C++ Code Intelligence & Workspace Symbol References', () =
     expect(res.occurrences[1].kind).toBe('declaration')
     expect(res.occurrences[2].filePath).toBe(mainPath)
     expect(res.occurrences[2].kind).toBe('reference')
+  })
+
+  it('tracks VFS mtimeMs/size across external writes and batches SFTP symlink readdir resolution', async () => {
+    const cm = new SshControlMaster(path.join(tmpRoot, 'ctl-sync'))
+    const pool = new OpenSshSftpPool(cm)
+    const vfs = new UnifiedVfs(cm)
+    const localEnv: Environment = {
+      id: 'local',
+      kind: 'local',
+      name: 'Local',
+      defaultPath: tmpRoot,
+      color: '#fff',
+      useTmux: false,
+      source: 'config',
+      status: 'connected'
+    }
+
+    const targetFile = path.join(tmpRoot, 'live_sync_probe.txt')
+    fs.writeFileSync(targetFile, 'initial-v1\n')
+    const initialRead = await vfs.readFile(localEnv, targetFile)
+    const initialStat = await vfs.stat(localEnv, targetFile)
+    expect(initialRead.mtimeMs).toBe(initialStat.mtimeMs)
+    expect(initialRead.size).toBe(initialStat.size)
+
+    // Simulate an external write from CLI/agent with distinct size & mtime
+    fs.writeFileSync(targetFile, 'updated-externally-by-cli-v2\n')
+    const bumpedTime = new Date(Date.now() + 5000)
+    fs.utimesSync(targetFile, bumpedTime, bumpedTime)
+    const nextStat = await vfs.stat(localEnv, targetFile)
+    expect(nextStat.mtimeMs).toBeGreaterThan(initialRead.mtimeMs)
+    expect(nextStat.size).not.toBe(initialRead.size)
+
+    // Verify OpenSshSftpPool.readdir resolves 20+ symlinks concurrently (batch size 16) and handles broken links
+    const sshEnv: Environment = {
+      id: 'ssh:mock',
+      kind: 'ssh',
+      name: 'MockSSH',
+      host: 'example.invalid',
+      defaultPath: '/work',
+      color: '#fff',
+      useTmux: true,
+      source: 'config',
+      status: 'connected'
+    }
+    let activeStats = 0
+    let maxConcurrentStats = 0
+    const rawItems = Array.from({ length: 22 }, (_, i) => ({
+      filename: `link_${i}`,
+      attrs: {
+        mode: 0o120777,
+        size: 12,
+        mtime: 1700000000
+      }
+    }))
+    ;(pool as any).getSession = async () => ({
+      readdir: (_p: string, cb: (err: Error | null, list: any[]) => void) => cb(null, rawItems)
+    })
+    ;(pool as any).stat = async (_e: Environment, p: string) => {
+      activeStats++
+      maxConcurrentStats = Math.max(maxConcurrentStats, activeStats)
+      await new Promise((r) => setTimeout(r, 5))
+      activeStats--
+      if (p.endsWith('link_21')) throw new Error('ENOENT broken symlink')
+      return {
+        isDirectory: () => p.endsWith('link_0') || p.endsWith('link_17')
+      }
+    }
+
+    const listed = await pool.readdir(sshEnv, '/work')
+    expect(listed.length).toBe(22)
+    expect(maxConcurrentStats).toBeGreaterThan(1)
+    expect(maxConcurrentStats).toBeLessThanOrEqual(16)
+    // Directories resolved via symlink target sort first
+    expect(listed[0].isDirectory).toBe(true)
+    expect(listed[1].isDirectory).toBe(true)
+    expect(listed.find((e) => e.name === 'link_21')?.isDirectory).toBe(false)
   })
 })

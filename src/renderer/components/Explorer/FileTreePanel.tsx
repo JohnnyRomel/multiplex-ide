@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronsDownUp,
+  Crosshair,
   Download,
   Eye,
   EyeOff,
@@ -32,6 +33,7 @@ interface TreeNodeProps {
   loadingDirs: Set<string>
   gitStatusMap: Record<string, string>
   showHidden: boolean
+  activeFilePath: string | null
   dragOverPath: string | null
   onToggleDir: (dirPath: string) => void
   onOpenFile: (filePath: string) => void
@@ -57,6 +59,7 @@ const TreeNodeRow: React.FC<TreeNodeProps> = ({
   loadingDirs,
   gitStatusMap,
   showHidden,
+  activeFilePath,
   dragOverPath,
   onToggleDir,
   onOpenFile,
@@ -70,6 +73,7 @@ const TreeNodeRow: React.FC<TreeNodeProps> = ({
   const isLoading = loadingDirs.has(entry.path)
   const dropTargetDir = entry.isDirectory ? entry.path : entry.path.slice(0, entry.path.lastIndexOf('/')) || '/'
   const isDropHighlight = entry.isDirectory && dragOverPath === entry.path
+  const isActiveFile = !entry.isDirectory && activeFilePath === entry.path
   const gitFlag = gitStatusMap[entry.path]
   const children = (childrenMap[entry.path] || []).filter((c) => showHidden || !c.name.startsWith('.'))
 
@@ -77,6 +81,7 @@ const TreeNodeRow: React.FC<TreeNodeProps> = ({
     <>
       <div
         draggable
+        data-tree-path={entry.path}
         onDragStart={(e) => onDragStartEntry(e, entry)}
         onDragOver={(e) => onDragOverDir(e, dropTargetDir)}
         onDragLeave={() => onDragLeaveDir(dropTargetDir)}
@@ -86,16 +91,16 @@ const TreeNodeRow: React.FC<TreeNodeProps> = ({
           if (entry.isDirectory) onToggleDir(entry.path)
           else onOpenFile(entry.path)
         }}
-        className="group relative flex h-[25px] items-center gap-1.5 pr-2 cursor-pointer text-[13px] select-none"
+        className={`group relative flex h-[25px] items-center gap-1.5 pr-2 cursor-pointer text-[13px] select-none ${
+          isDropHighlight || isActiveFile ? '' : 'hover:bg-[var(--st-sidebar-hover)]'
+        }`}
         style={{
           paddingLeft: `${10 + depth * 14}px`,
-          backgroundColor: isDropHighlight ? 'rgba(166, 226, 46, 0.2)' : 'transparent'
-        }}
-        onMouseEnter={(e) => {
-          if (!isDropHighlight) e.currentTarget.style.backgroundColor = 'var(--st-sidebar-hover)'
-        }}
-        onMouseLeave={(e) => {
-          if (!isDropHighlight) e.currentTarget.style.backgroundColor = 'transparent'
+          backgroundColor: isDropHighlight
+            ? 'rgba(166, 226, 46, 0.2)'
+            : isActiveFile
+              ? 'var(--st-sidebar-active)'
+              : undefined
         }}
         title={`${entry.path}${!entry.isDirectory ? ` (${formatEntrySize(entry.size)})` : ''}${entry.isSymlink ? ' [symlink]' : ''}${env.kind === 'ssh' ? ' · Drag between trees to transfer, or ⌥+Drag to Finder' : ''}`}
       >
@@ -175,6 +180,7 @@ const TreeNodeRow: React.FC<TreeNodeProps> = ({
             loadingDirs={loadingDirs}
             gitStatusMap={gitStatusMap}
             showHidden={showHidden}
+            activeFilePath={activeFilePath}
             dragOverPath={dragOverPath}
             onToggleDir={onToggleDir}
             onOpenFile={onOpenFile}
@@ -219,8 +225,10 @@ export const SingleEnvFileTree: React.FC<SingleEnvTreeProps> = ({
   const addToast = useAppStore((s) => s.addToast)
   const bumpDirRefresh = useAppStore((s) => s.bumpDirRefresh)
   const retargetTabsForPath = useAppStore((s) => s.retargetTabsForPath)
+  const closeTabsForDeletedPath = useAppStore((s) => s.closeTabsForDeletedPath)
 
   const env = environments.find((e) => e.id === envId)
+  const activeTabForEnv = tabs.find((t) => t.id === activeTabId && t.envId === envId && !t.isDiff) || null
   const rootPath = envRootPaths[envId] || env?.defaultPath || '~'
 
   const [pathInput, setPathInput] = useState(rootPath)
@@ -242,6 +250,22 @@ export const SingleEnvFileTree: React.FC<SingleEnvTreeProps> = ({
 
   const expandedRef = useRef(expanded)
   expandedRef.current = expanded
+  const treeScrollRef = useRef<HTMLDivElement>(null)
+  const inlineInputRef = useRef<HTMLInputElement>(null)
+
+  useEffect(() => {
+    if (!inlinePrompt) return
+    requestAnimationFrame(() => {
+      const inp = inlineInputRef.current
+      if (!inp) return
+      inp.focus()
+      if (inlinePrompt.mode === 'rename' && inlinePrompt.value) {
+        const dot = inlinePrompt.value.lastIndexOf('.')
+        if (dot > 0) inp.setSelectionRange(0, dot)
+        else inp.select()
+      }
+    })
+  }, [inlinePrompt?.mode, inlinePrompt?.parentDir, inlinePrompt?.targetEntry?.path])
 
   useEffect(() => {
     setPathInput(rootPath)
@@ -287,6 +311,12 @@ export const SingleEnvFileTree: React.FC<SingleEnvTreeProps> = ({
       return
     }
     void loadDirectory(rootPath, true)
+    // Also refresh expanded subdirectories when a file transfer or external refresh bumps nonce
+    if (dirRefreshNonce > 0) {
+      for (const dir of expandedRef.current) {
+        if (dir !== rootPath) void loadDirectory(dir, false)
+      }
+    }
   }, [env?.id, env?.status, rootPath, dirRefreshNonce])
 
   useEffect(() => {
@@ -487,11 +517,50 @@ export const SingleEnvFileTree: React.FC<SingleEnvTreeProps> = ({
     if (!confirmed) return
     try {
       await window.multiplex.deleteEntry(env.id, entry.path)
+      closeTabsForDeletedPath(env.id, entry.path)
       addToast('info', `Deleted ${entry.name}`)
       refreshAfterMutation([parentOf(entry.path), resolvedRoot], entry.path)
     } catch (err: any) {
       addToast('error', `Delete failed: ${err?.message || err}`)
     }
+  }
+
+  const handleRevealActiveFile = async () => {
+    if (!activeTabForEnv) return
+    const targetPath = activeTabForEnv.path
+    if (targetPath.startsWith('.') || targetPath.includes('/.')) {
+      setShowHidden(true)
+    }
+    const cleanRoot = resolvedRoot.replace(/\/+$/, '')
+    if (!targetPath.startsWith(cleanRoot + '/')) {
+      const parent = parentOf(targetPath)
+      setEnvRootPath(env.id, parent)
+      setExpanded(new Set())
+      return
+    }
+    const rel = targetPath.slice(cleanRoot.length + 1)
+    const parts = rel.split('/')
+    parts.pop() // remove filename
+    const dirsToExpand: string[] = []
+    let cur = cleanRoot
+    for (const seg of parts) {
+      cur = `${cur}/${seg}`
+      dirsToExpand.push(cur)
+    }
+    setExpanded((prev) => {
+      const next = new Set(prev)
+      for (const d of dirsToExpand) next.add(d)
+      return next
+    })
+    await Promise.all(
+      dirsToExpand.map((d) => (childrenMap[d] ? Promise.resolve() : loadDirectory(d, false)))
+    )
+    requestAnimationFrame(() => {
+      const el = treeScrollRef.current?.querySelector(
+        `[data-tree-path="${CSS.escape(targetPath)}"]`
+      ) as HTMLElement | null
+      el?.scrollIntoView({ block: 'center' })
+    })
   }
 
   return (
@@ -576,6 +645,16 @@ export const SingleEnvFileTree: React.FC<SingleEnvTreeProps> = ({
 
         <div className="flex items-center gap-0.5 shrink-0">
           {extraRightActions}
+          {activeTabForEnv && (
+            <button
+              onClick={() => void handleRevealActiveFile()}
+              title="Reveal Active File in Tree"
+              className="rounded p-1 hover:bg-white/10"
+              style={{ color: 'var(--st-text-dim)' }}
+            >
+              <Crosshair className="h-3.5 w-3.5" />
+            </button>
+          )}
           <button
             onClick={() => setInlinePrompt({ mode: 'new-file', parentDir: resolvedRoot, value: '' })}
             title="New File"
@@ -675,16 +754,25 @@ export const SingleEnvFileTree: React.FC<SingleEnvTreeProps> = ({
       {inlinePrompt && (
         <form
           onSubmit={handleInlineSubmit}
-          className="flex items-center gap-1 px-2 py-1.5 border-b"
+          className="flex items-center gap-1.5 px-2 py-1.5 border-b"
           style={{ backgroundColor: 'var(--st-panel)', borderColor: 'var(--st-border-light)' }}
         >
-          <span className="text-[11px] uppercase font-semibold shrink-0" style={{ color: 'var(--st-accent)' }}>
-            {inlinePrompt.mode === 'new-file' ? 'File:' : inlinePrompt.mode === 'new-folder' ? 'Dir:' : 'Rename:'}
+          <span className="text-[11px] font-mono shrink-0 truncate max-w-[115px]" style={{ color: 'var(--st-accent)' }}>
+            {inlinePrompt.mode === 'new-file'
+              ? `+file (${inlinePrompt.parentDir.split('/').pop() || '/'})`
+              : inlinePrompt.mode === 'new-folder'
+                ? `+dir (${inlinePrompt.parentDir.split('/').pop() || '/'})`
+                : 'rename:'}
           </span>
           <input
-            autoFocus
+            ref={inlineInputRef}
             value={inlinePrompt.value}
             onChange={(e) => setInlinePrompt({ ...inlinePrompt, value: e.target.value })}
+            onBlur={() => {
+              if (!inlinePrompt.value.trim() || (inlinePrompt.mode === 'rename' && inlinePrompt.value === inlinePrompt.targetEntry?.name)) {
+                setInlinePrompt(null)
+              }
+            }}
             onKeyDown={(e) => {
               if (e.key === 'Escape') setInlinePrompt(null)
             }}
@@ -695,7 +783,7 @@ export const SingleEnvFileTree: React.FC<SingleEnvTreeProps> = ({
       )}
 
       {/* Directory Tree */}
-      <div className="flex-1 overflow-y-auto py-1">
+      <div ref={treeScrollRef} className="flex-1 overflow-y-auto py-1">
         {env.kind === 'ssh' && env.status !== 'connected' ? (
           <div className="flex flex-col items-center justify-center gap-2.5 px-4 py-8 text-center text-[12.5px]">
             <div style={{ color: 'var(--st-text-muted)' }}>
@@ -755,6 +843,7 @@ export const SingleEnvFileTree: React.FC<SingleEnvTreeProps> = ({
               loadingDirs={loadingDirs}
               gitStatusMap={envGitStatus[env.id] || {}}
               showHidden={showHidden}
+              activeFilePath={activeTabForEnv?.path ?? null}
               dragOverPath={dragOverPath}
               onToggleDir={handleToggleDir}
               onOpenFile={(fp) => void openFile(env.id, fp)}

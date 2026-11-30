@@ -92,6 +92,39 @@ function getActiveMonacoEditor(): monaco.editor.ICodeEditor | null {
   return monacoEditors.get(preferredKey) || monacoEditors.get('pane-0') || null
 }
 
+/**
+ * Returns single-line highlighted text from the active Monaco editor or focused xterm terminal
+ * to pre-seed Global Search (`⌘⇧F`) just like Sublime Text / VS Code.
+ */
+export function getSelectedTextForSearch(): string {
+  const ed = getActiveMonacoEditor()
+  if (ed) {
+    const model = ed.getModel()
+    const sel = ed.getSelection()
+    if (model && sel && !sel.isEmpty() && sel.startLineNumber === sel.endLineNumber) {
+      const picked = model.getValueInRange(sel).trim()
+      if (picked && picked.length <= 160) return picked
+    }
+  }
+  const state = useAppStore.getState()
+  if (state.focusedTerminalId) {
+    const term = terminalInstances.get(state.focusedTerminalId)
+    if (term?.hasSelection()) {
+      const picked = term.getSelection().trim()
+      if (picked && !picked.includes('\n') && picked.length <= 160) return picked
+    }
+  }
+  return ''
+}
+
+export function triggerGoToLineInActiveEditor(): void {
+  const ed = getActiveMonacoEditor()
+  if (ed && ed.getModel()) {
+    ed.focus()
+    ed.trigger('statusbar', 'editor.action.gotoLine', null)
+  }
+}
+
 function extractMonacoCopyText(ed: monaco.editor.ICodeEditor): { text: string; isWholeLine: boolean } {
   const model = ed.getModel()
   if (!model) return { text: '', isWholeLine: false }

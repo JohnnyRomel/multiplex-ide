@@ -10,7 +10,7 @@ import { EditorWorkbench } from './components/Editor/EditorWorkbench'
 import { QuickOpenModal } from './components/Editor/QuickOpenModal'
 import { TerminalWorkspaceArea } from './components/Terminal/TerminalPaneTree'
 import { GlobalSearchPanel } from './components/Search/GlobalSearchPanel'
-import { handleClipboardAction } from './utils/clipboardBridge'
+import { getSelectedTextForSearch, handleClipboardAction } from './utils/clipboardBridge'
 
 export default function App() {
   const theme = useAppStore((s) => s.theme)
@@ -111,9 +111,34 @@ export default function App() {
     }
     window.addEventListener('online', onNetworkOnline)
 
+    // Warn before closing/reloading window if any editor tab has unsaved changes
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      const hasDirty = useAppStore.getState().tabs.some((t) => t.isDirty && !t.isDiff)
+      if (hasDirty) {
+        e.preventDefault()
+        e.returnValue = ''
+      }
+    }
+    window.addEventListener('beforeunload', onBeforeUnload)
+
+    // Live disk-sync for visible editor tabs (so edits made by `agy` / `git` in the terminal
+    // automatically refresh clean open files in the editor!)
+    const onWindowFocus = () => {
+      void useAppStore.getState().syncOpenTabsWithDisk()
+    }
+    window.addEventListener('focus', onWindowFocus)
+    const diskSyncTimer = setInterval(() => {
+      if (document.hasFocus()) {
+        void useAppStore.getState().syncOpenTabsWithDisk()
+      }
+    }, 4000)
+
     return () => {
       mounted = false
+      clearInterval(diskSyncTimer)
       window.removeEventListener('online', onNetworkOnline)
+      window.removeEventListener('beforeunload', onBeforeUnload)
+      window.removeEventListener('focus', onWindowFocus)
       unsubs.forEach((fn) => fn())
     }
   }, [])
@@ -198,11 +223,18 @@ export default function App() {
         return
       }
 
-      // Cmd+Shift+F -> Sublime Find in Files
+      // Cmd+Shift+F -> Sublime Find in Files (seeds highlighted text & focuses search input even if already open!)
       if (e.shiftKey && !e.altKey && key === 'f') {
         e.preventDefault()
         e.stopPropagation()
+        const picked = getSelectedTextForSearch()
+        if (picked) {
+          state.setSearchQuery(picked)
+        }
         state.setShowSearchPanel(true)
+        requestAnimationFrame(() => {
+          window.dispatchEvent(new CustomEvent('mide:focus-global-search'))
+        })
         return
       }
 

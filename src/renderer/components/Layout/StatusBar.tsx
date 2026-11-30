@@ -2,6 +2,7 @@ import React from 'react'
 import { GitBranch, UploadCloud } from 'lucide-react'
 import type { EditorThemeId } from '@shared/types'
 import { useAppStore } from '@renderer/stores/useAppStore'
+import { triggerGoToLineInActiveEditor } from '@renderer/utils/clipboardBridge'
 
 const THEME_CYCLE: EditorThemeId[] = ['monokai', 'mariana', 'boxy']
 const THEME_LABELS: Record<EditorThemeId, string> = {
@@ -14,6 +15,12 @@ export const StatusBar: React.FC = () => {
   const activeEnvId = useAppStore((s) => s.activeEnvId)
   const environments = useAppStore((s) => s.environments)
   const envGitBranches = useAppStore((s) => s.envGitBranches)
+  const layoutMode = useAppStore((s) => s.layoutMode)
+  const tabs = useAppStore((s) => s.tabs)
+  const activeTabId = useAppStore((s) => s.activeTabId)
+  const secondaryTabId = useAppStore((s) => s.secondaryTabId)
+  const editorColumns = useAppStore((s) => s.editorColumns)
+  const editorFocusGroup = useAppStore((s) => s.editorFocusGroup)
   const cursorInfo = useAppStore((s) => s.cursorInfo)
   const theme = useAppStore((s) => s.theme)
   const setTheme = useAppStore((s) => s.setTheme)
@@ -28,6 +35,8 @@ export const StatusBar: React.FC = () => {
   const env = environments.find((e) => e.id === activeEnvId)
   const branch = envGitBranches[activeEnvId]
   const runningTransfers = transfers.filter((t) => t.status === 'running' || t.status === 'queued')
+  const focusedTabId = editorColumns === 2 && editorFocusGroup === 1 ? secondaryTabId : activeTabId
+  const activeTab = layoutMode !== 'terminal' ? tabs.find((t) => t.id === focusedTabId) || null : null
 
   const nextTheme = () => {
     const idx = THEME_CYCLE.indexOf(theme)
@@ -97,14 +106,23 @@ export const StatusBar: React.FC = () => {
       </div>
 
       <div className="flex items-center gap-4 font-mono text-[11.5px]">
-        <span>
-          Line {cursorInfo.line}, Column {cursorInfo.column}
-        </span>
-        <span>Spaces: {cursorInfo.tabSize}</span>
-        <span>UTF-8</span>
-        <span className="capitalize" style={{ color: 'var(--st-text-muted)' }}>
-          {cursorInfo.language}
-        </span>
+        {activeTab && !activeTab.isBinary && (
+          <>
+            <button
+              onClick={triggerGoToLineInActiveEditor}
+              title="Go to Line (⌃G)"
+              className="hover:underline"
+              style={{ color: 'var(--st-text-muted)' }}
+            >
+              Line {cursorInfo.line}, Column {cursorInfo.column}
+            </button>
+            <span>Spaces: {cursorInfo.tabSize}</span>
+            <span>{activeTab.encoding || 'UTF-8'}</span>
+            <span className="capitalize" style={{ color: 'var(--st-text-muted)' }}>
+              {cursorInfo.language}
+            </span>
+          </>
+        )}
         <div className="flex items-center gap-0.5">
           <button
             onClick={() => adjustFontSize(-1)}

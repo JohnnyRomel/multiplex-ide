@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { ChevronDown, ChevronRight, Loader2, Square, X } from 'lucide-react'
 import type { SearchMatch } from '@shared/types'
+import { jumpToCodeLocation } from '@renderer/components/Editor/codeIntel'
 import { useAppStore } from '@renderer/stores/useAppStore'
 
 /**
@@ -44,7 +45,15 @@ export const GlobalSearchPanel: React.FC = () => {
   }, [activeEnvId, envRootPaths, selectedIds.join(',')])
 
   useEffect(() => {
-    requestAnimationFrame(() => findInputRef.current?.focus())
+    const focusInput = () => {
+      requestAnimationFrame(() => {
+        findInputRef.current?.focus()
+        findInputRef.current?.select()
+      })
+    }
+    focusInput()
+    window.addEventListener('mide:focus-global-search', focusInput)
+    return () => window.removeEventListener('mide:focus-global-search', focusInput)
   }, [])
 
   const toggleTargetEnv = (envId: string) => {
@@ -245,7 +254,8 @@ export const GlobalSearchPanel: React.FC = () => {
             {searchRunning && <Loader2 className="h-3.5 w-3.5 animate-spin" style={{ color: 'var(--st-accent)' }} />}
             {searchDone && (
               <span>
-                {searchDone.totalMatches} matches across {grouped.length} files ({searchDone.durationMs}ms)
+                {searchDone.totalMatches}
+                {searchDone.truncated ? '+' : ''} matches across {grouped.length} files ({searchDone.durationMs}ms)
               </span>
             )}
           </div>
@@ -309,7 +319,7 @@ export const GlobalSearchPanel: React.FC = () => {
                     return (
                       <div
                         key={`${m.line}-${m.column}-${i}`}
-                        onClick={() => void openFile(m.envId, m.filePath, { line: m.line, column: m.column })}
+                        onClick={() => void jumpToCodeLocation(m.envId, m.filePath, m.line, m.column)}
                         className="flex items-baseline gap-2 pl-5 pr-2 py-0.5 cursor-pointer hover:bg-white/5"
                       >
                         <span className="w-[46px] shrink-0 text-right" style={{ color: 'var(--st-text-dim)' }}>

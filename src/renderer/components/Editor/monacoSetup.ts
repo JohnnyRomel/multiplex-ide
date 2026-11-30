@@ -270,6 +270,11 @@ export function bindSublimeKeybindings(
     editor.trigger('sublime', 'editor.action.insertCursorAtEndOfEachLineSelected', null)
   })
 
+  // Sublime `⌃G` -> Go to Line
+  editor.addCommand(monaco.KeyMod.WinCtrl | monaco.KeyCode.KeyG, () => {
+    editor.trigger('sublime', 'editor.action.gotoLine', null)
+  })
+
   // Sublime `⌘R` & VS Code `⌘⇧O` -> Goto Symbol in File (functions, classes, macros)
   editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyR, () => {
     editor.trigger('code-intel', 'editor.action.quickOutline', null)

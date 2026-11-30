@@ -105,6 +105,7 @@ export const WorkspaceListSection: React.FC = () => {
   const handleRemoveEnv = async (e: React.MouseEvent, env: Environment) => {
     e.stopPropagation()
     if (env.kind === 'local') return
+    if (!window.confirm(`Remove workspace "${env.name}" from MultiplexIDE?`)) return
     const list = await window.multiplex.deleteCustomHost(env.id)
     setEnvironments(list)
   }

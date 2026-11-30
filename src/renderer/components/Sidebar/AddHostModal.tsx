@@ -20,13 +20,18 @@ export const AddHostModal: React.FC = () => {
   const [port, setPort] = useState('22')
   const [proxyJump, setProxyJump] = useState('')
   const [defaultPath, setDefaultPath] = useState('~/workspace')
-  const [useTmux, setUseTmux] = useState(false)
+  const [useTmux, setUseTmux] = useState(true)
   const [color, setColor] = useState(COLORS[0])
 
   useEffect(() => {
     if (!show) return
     void window.multiplex.listSshConfigHosts().then(setSshConfigHosts).catch(() => {})
-  }, [show])
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShow(false)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [show, setShow])
 
   if (!show) return null
 
@@ -172,6 +177,33 @@ export const AddHostModal: React.FC = () => {
                 value={user}
                 onChange={(e) => setUser(e.target.value)}
                 placeholder="root / ubuntu"
+                className="w-full rounded border px-2.5 py-1.5 outline-none font-mono text-[12.5px]"
+                style={{ backgroundColor: 'var(--st-input)', borderColor: 'var(--st-border-light)' }}
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2.5">
+            <div>
+              <label className="block mb-1 text-[12px]" style={{ color: 'var(--st-text-muted)' }}>
+                Port
+              </label>
+              <input
+                value={port}
+                onChange={(e) => setPort(e.target.value)}
+                placeholder="22"
+                className="w-full rounded border px-2.5 py-1.5 outline-none font-mono text-[12.5px]"
+                style={{ backgroundColor: 'var(--st-input)', borderColor: 'var(--st-border-light)' }}
+              />
+            </div>
+            <div>
+              <label className="block mb-1 text-[12px]" style={{ color: 'var(--st-text-muted)' }}>
+                ProxyJump (optional)
+              </label>
+              <input
+                value={proxyJump}
+                onChange={(e) => setProxyJump(e.target.value)}
+                placeholder="bastion-host"
                 className="w-full rounded border px-2.5 py-1.5 outline-none font-mono text-[12.5px]"
                 style={{ backgroundColor: 'var(--st-input)', borderColor: 'var(--st-border-light)' }}
               />

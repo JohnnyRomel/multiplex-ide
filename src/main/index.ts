@@ -1,4 +1,4 @@
-import { app, BrowserWindow, Menu, nativeImage, powerMonitor, session, shell, webContents } from 'electron'
+import { app, BrowserWindow, dialog, Menu, nativeImage, powerMonitor, session, shell, webContents } from 'electron'
 import fs from 'fs'
 import path from 'path'
 import { IPC } from '@shared/ipc'
@@ -103,6 +103,23 @@ function createWindow(): void {
   })
   mainWindow.webContents.on('render-process-gone', () => {
     terminalManager?.killAll()
+  })
+
+  // Protect unsaved editor changes when closing the window or pressing ⌘Q
+  mainWindow.webContents.on('will-prevent-unload', (event) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return
+    const choice = dialog.showMessageBoxSync(mainWindow, {
+      type: 'warning',
+      buttons: ['Keep Editing', 'Discard Unsaved Changes'],
+      defaultId: 0,
+      cancelId: 0,
+      title: 'Unsaved Changes',
+      message: 'You have unsaved file changes in MultiplexIDE.',
+      detail: 'If you close or reload now, your unsaved edits in the editor will be lost.'
+    })
+    if (choice === 1) {
+      event.preventDefault()
+    }
   })
 
   mainWindow.on('closed', () => {

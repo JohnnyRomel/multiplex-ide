@@ -1,8 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
+import * as monaco from 'monaco-editor'
 import { Globe, Loader2 } from 'lucide-react'
 import type { QuickOpenFile } from '@shared/types'
 import { FileIcon } from '@renderer/components/Common/FileIcon'
 import { useAppStore } from '@renderer/stores/useAppStore'
+import { jumpToCodeLocation, tabModelUri } from './codeIntel'
 
 /**
  * Computes highlight character indices preferring contiguous substring matches FIRST
@@ -235,9 +237,28 @@ export const QuickOpenModal: React.FC = () => {
   const envMap = new Map(environments.map((e) => [e.id, e]))
   const activeEnv = envMap.get(activeEnvId)
 
-  const handleSelect = (item: QuickOpenFile) => {
+  const handleSelect = (item: QuickOpenFile, inColumn2 = false) => {
     setShow(false)
-    void openFile(item.envId, item.filePath, targetLine ? { line: targetLine, column: 1 } : undefined)
+    if (inColumn2) {
+      useAppStore.getState().setEditorColumns(2)
+      void openFile(item.envId, item.filePath, targetLine ? { line: targetLine, column: 1 } : undefined, 1)
+      return
+    }
+    if (targetLine) {
+      void jumpToCodeLocation(item.envId, item.filePath, targetLine, 1)
+    } else {
+      const s = useAppStore.getState()
+      const curTab = s.tabs.find((t) => t.id === s.activeTabId)
+      if (curTab && !curTab.isDiff && !(curTab.envId === item.envId && curTab.path === item.filePath)) {
+        s.pushNavLocation({
+          envId: curTab.envId,
+          path: curTab.path,
+          line: s.cursorInfo.line || 1,
+          column: s.cursorInfo.column || 1
+        })
+      }
+      void openFile(item.envId, item.filePath)
+    }
   }
 
   return (
@@ -257,7 +278,29 @@ export const QuickOpenModal: React.FC = () => {
               ref={inputRef}
               autoFocus
               value={query}
-              onChange={(e) => setQuery(e.target.value)}
+              onChange={(e) => {
+                const v = e.target.value
+                // Sublime `@` shortcut: switch directly into Monaco Goto Symbol in File!
+                if (v === '@') {
+                  const s = useAppStore.getState()
+                  const activeTab = s.tabs.find((t) => t.id === s.activeTabId)
+                  if (activeTab && !activeTab.isDiff) {
+                    setShow(false)
+                    const uri = tabModelUri(activeTab.envId, activeTab.path).toString()
+                    const ed =
+                      monaco.editor.getEditors().find((x) => x.getModel()?.uri.toString() === uri) ||
+                      monaco.editor.getEditors()[0]
+                    if (ed) {
+                      requestAnimationFrame(() => {
+                        ed.focus()
+                        ed.trigger('quickopen', 'editor.action.quickOutline', null)
+                      })
+                    }
+                    return
+                  }
+                }
+                setQuery(v)
+              }}
               onKeyDown={(e) => {
                 if (e.key === 'Escape') {
                   e.preventDefault()
@@ -268,12 +311,24 @@ export const QuickOpenModal: React.FC = () => {
                 } else if (e.key === 'ArrowUp') {
                   e.preventDefault()
                   setSelectedIdx((i) => Math.max(0, i - 1))
-                } else if (e.key === 'Enter' && ranked[selectedIdx]) {
+                } else if (e.key === 'Enter') {
                   e.preventDefault()
-                  handleSelect(ranked[selectedIdx])
+                  // Pure `:line` (e.g. `:120`) jumps straight to that line in the active tab!
+                  if (!pathQuery && targetLine) {
+                    const s = useAppStore.getState()
+                    const curTab = s.tabs.find((t) => t.id === s.activeTabId)
+                    if (curTab && !curTab.isDiff) {
+                      setShow(false)
+                      void jumpToCodeLocation(curTab.envId, curTab.path, targetLine, 1)
+                      return
+                    }
+                  }
+                  if (ranked[selectedIdx]) {
+                    handleSelect(ranked[selectedIdx], e.metaKey)
+                  }
                 }
               }}
-              placeholder="Goto Anything — e.g. feature_handler.cpp or file.py:42 ..."
+              placeholder="Goto Anything — file.cpp, file.py:42, :line, or @ for symbols (⌘⏎ split)..."
               className="w-full rounded border pl-3 pr-8 py-2 font-mono text-[14px] outline-none"
               style={{
                 backgroundColor: 'var(--st-input)',
