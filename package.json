@@ -22,7 +22,7 @@
     "licenses:check": "node scripts/generate-notices.mjs --check",
     "rebuild": "electron-rebuild -f -w node-pty",
     "postinstall": "chmod +x node_modules/node-pty/prebuilds/darwin-*/spawn-helper 2>/dev/null || true; electron-rebuild -f -w node-pty || true",
-    "package:mac": "npm run build && electron-builder --mac"
+    "package:mac": "npm run build && CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --mac && (chmod +x dist/mac*/MultiplexIDE.app/Contents/Resources/app.asar.unpacked/node_modules/node-pty/build/Release/spawn-helper dist/mac*/MultiplexIDE.app/Contents/Resources/app.asar.unpacked/node_modules/node-pty/prebuilds/darwin-*/spawn-helper 2>/dev/null || true) && codesign --force --deep --sign - dist/mac*/MultiplexIDE.app"
   },
   "dependencies": {
     "@xterm/addon-canvas": "^0.7.0",
@@ -66,9 +66,13 @@
     },
     "files": [
       "out/**/*",
+      "!node_modules/monaco-editor/**/*",
       "package.json",
       "LICENSE",
       "THIRD_PARTY_NOTICES.md"
+    ],
+    "asarUnpack": [
+      "**/node_modules/node-pty/**/*"
     ],
     "extraResources": [
       {
