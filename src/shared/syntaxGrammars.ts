@@ -75,16 +75,32 @@ export const enhancedCppLanguage: any = {
 
   tokenizer: {
     root: [
-      [/^\s*#\s*include\b/, { token: 'keyword.directive', next: '@include' }],
-      [/^\s*#\s*(?:define|undef|ifdef|ifndef|if|elif|else|endif|pragma|error|warning|line)\b/, 'keyword.directive'],
+      [/^(\s*#\s*include\b)([ \t]*)(<[^>]*>|"[^"]*")/, ['keyword.directive', 'white', 'string.include']],
+      [/^\s*#\s*(?:include|define|undef|ifdef|ifndef|if|elif|else|endif|pragma|error|warning|line)\b/, 'keyword.directive'],
 
       [/\[\[\s*[a-zA-Z_][\w:,\s]*\]\]/, 'annotation'],
 
       { include: '@whitespace' },
 
-      [/R"([a-zA-Z0-9_{}[\]#<>%:;.?*+\-/^&|~!=,']*)\(/, { token: 'string.quote', next: '@rawstring.$1' }],
-      [/(?:u8|u|U|L)?"/, { token: 'string.quote', next: '@string' }],
-      [/(?:u8|u|U|L)?'/, { token: 'string.quote', next: '@char' }],
+      [/(?:u8|u|U|L)?R"([^()\\\s]{0,16})\(/, { token: 'string.quote', next: '@rawstring.$1' }],
+      [
+        /(?:u8|u|U|L)?"/,
+        {
+          cases: {
+            '@eos': 'string.quote',
+            '@default': { token: 'string.quote', next: '@string' }
+          }
+        }
+      ],
+      [
+        /(?:u8|u|U|L)?'/,
+        {
+          cases: {
+            '@eos': 'string.quote',
+            '@default': { token: 'string.quote', next: '@char' }
+          }
+        }
+      ],
 
       // Namespace prefix (std::, my_app::core::)
       [/[a-zA-Z_]\w*(?=\s*::)/, 'namespace'],
@@ -166,50 +182,44 @@ export const enhancedCppLanguage: any = {
       [/[;,.?:]/, 'delimiter']
     ],
 
-    include: [
-      [/\s+/, 'white'],
-      [/<[^>]+>/, { token: 'string.include', next: '@pop' }],
-      [/"[^"]+"/, { token: 'string.include', next: '@pop' }],
-      [/$/, '', '@pop']
-    ],
-
     whitespace: [
       [/[ \t\r\n]+/, 'white'],
       [/\/\*/, 'comment', '@comment'],
-      [/\/\//, 'comment', '@linecomment']
-    ],
-
-    linecomment: [
-      [/\b(?:TODO|FIXME|NOTE|HACK|XXX)\b/, 'comment.todo'],
-      [/[^TFAHNX\r\n]+/, 'comment'],
-      [/[TFAHNX]/, 'comment'],
-      [/$/, '', '@pop']
+      // Stateless single-line comments: NEVER push a state that relies on `/$/` `@pop` (Monarch stops at
+      // `pos === lineLength` before zero-width `/$/` rules run, which caused `//` to bleed onto next lines!)
+      [/(\/\/.*?)(\b(?:TODO|FIXME|NOTE|HACK|XXX)\b)(.*)$/, ['comment', 'comment.todo', 'comment']],
+      [/\/\/.*$/, 'comment']
     ],
 
     comment: [
-      [/\b(?:TODO|FIXME|NOTE|HACK|XXX)\b/, 'comment.todo'],
-      [/[^/*TFAHNX]+/, 'comment'],
       [/\*\//, 'comment', '@pop'],
-      [/[/*TFAHNX]/, 'comment']
+      [/\b(?:TODO|FIXME|NOTE|HACK|XXX)\b/, 'comment.todo'],
+      [/[a-zA-Z0-9_]+/, 'comment'],
+      [/[^/*a-zA-Z0-9_]+/, 'comment'],
+      [/[/*]/, 'comment']
     ],
 
     string: [
-      [/[^\\"]+/, 'string'],
-      [/@escapes/, 'string.escape'],
-      [/\\./, 'string.escape'],
-      [/"/, { token: 'string.quote', next: '@pop' }]
+      [/\\$/, 'string.escape'],
+      [/@escapes/, { cases: { '@eos': { token: 'string.escape', next: '@pop' }, '@default': 'string.escape' } }],
+      [/\\./, { cases: { '@eos': { token: 'string.escape', next: '@pop' }, '@default': 'string.escape' } }],
+      [/"/, { token: 'string.quote', next: '@pop' }],
+      [/[^\\"]+/, { cases: { '@eos': { token: 'string', next: '@pop' }, '@default': 'string' } }],
+      [/\\/, { cases: { '@eos': { token: 'string.escape', next: '@pop' }, '@default': 'string.escape' } }]
     ],
 
     char: [
-      [/[^\\']+/, 'string'],
-      [/@escapes/, 'string.escape'],
-      [/\\./, 'string.escape'],
-      [/'/, { token: 'string.quote', next: '@pop' }]
+      [/\\$/, 'string.escape'],
+      [/@escapes/, { cases: { '@eos': { token: 'string.escape', next: '@pop' }, '@default': 'string.escape' } }],
+      [/\\./, { cases: { '@eos': { token: 'string.escape', next: '@pop' }, '@default': 'string.escape' } }],
+      [/'/, { token: 'string.quote', next: '@pop' }],
+      [/[^\\']+/, { cases: { '@eos': { token: 'string', next: '@pop' }, '@default': 'string' } }],
+      [/\\/, { cases: { '@eos': { token: 'string.escape', next: '@pop' }, '@default': 'string.escape' } }]
     ],
 
     rawstring: [
       [
-        /\)([a-zA-Z0-9_{}[\]#<>%:;.?*+\-/^&|~!=,']*)"/,
+        /\)([^()\\\s]{0,16})"/,
         {
           cases: {
             '$1==$S2': { token: 'string.quote', next: '@pop' },
@@ -272,10 +282,10 @@ export const enhancedPythonLanguage: any = {
       [/(?:f|fr|rf)'''/i, { token: 'string.quote', next: '@fstringTripleSingle' }],
       [/(?:r|u|b|br|rb)?"""/i, { token: 'string.quote', next: '@stringTripleDouble' }],
       [/(?:r|u|b|br|rb)?'''/i, { token: 'string.quote', next: '@stringTripleSingle' }],
-      [/(?:f|fr|rf)"/i, { token: 'string.quote', next: '@fstringDouble' }],
-      [/(?:f|fr|rf)'/i, { token: 'string.quote', next: '@fstringSingle' }],
-      [/(?:r|u|b|br|rb)?"/i, { token: 'string.quote', next: '@stringDouble' }],
-      [/(?:r|u|b|br|rb)?'/i, { token: 'string.quote', next: '@stringSingle' }],
+      [/(?:f|fr|rf)"/i, { cases: { '@eos': 'string.quote', '@default': { token: 'string.quote', next: '@fstringDouble' } } }],
+      [/(?:f|fr|rf)'/i, { cases: { '@eos': 'string.quote', '@default': { token: 'string.quote', next: '@fstringSingle' } } }],
+      [/(?:r|u|b|br|rb)?"/i, { cases: { '@eos': 'string.quote', '@default': { token: 'string.quote', next: '@stringDouble' } } }],
+      [/(?:r|u|b|br|rb)?'/i, { cases: { '@eos': 'string.quote', '@default': { token: 'string.quote', next: '@stringSingle' } } }],
 
       [/__[a-zA-Z0-9_]+__/, 'support.function.magic'],
 
@@ -345,21 +355,25 @@ export const enhancedPythonLanguage: any = {
 
     whitespace: [
       [/[ \t\r\n]+/, 'white'],
-      [/#\s*(?:TODO|FIXME|NOTE|HACK|XXX).*$/, 'comment.todo'],
+      [/(#.*?)(\b(?:TODO|FIXME|NOTE|HACK|XXX)\b)(.*)$/, ['comment', 'comment.todo', 'comment']],
       [/#.*$/, 'comment']
     ],
 
     stringDouble: [
-      [/[^\\"]+/, 'string'],
-      [/@escapes/, 'string.escape'],
-      [/\\./, 'string.escape'],
-      [/"/, { token: 'string.quote', next: '@pop' }]
+      [/\\$/, 'string.escape'],
+      [/@escapes/, { cases: { '@eos': { token: 'string.escape', next: '@pop' }, '@default': 'string.escape' } }],
+      [/\\./, { cases: { '@eos': { token: 'string.escape', next: '@pop' }, '@default': 'string.escape' } }],
+      [/"/, { token: 'string.quote', next: '@pop' }],
+      [/[^\\"]+/, { cases: { '@eos': { token: 'string', next: '@pop' }, '@default': 'string' } }],
+      [/\\/, { cases: { '@eos': { token: 'string.escape', next: '@pop' }, '@default': 'string.escape' } }]
     ],
     stringSingle: [
-      [/[^\\']+/, 'string'],
-      [/@escapes/, 'string.escape'],
-      [/\\./, 'string.escape'],
-      [/'/, { token: 'string.quote', next: '@pop' }]
+      [/\\$/, 'string.escape'],
+      [/@escapes/, { cases: { '@eos': { token: 'string.escape', next: '@pop' }, '@default': 'string.escape' } }],
+      [/\\./, { cases: { '@eos': { token: 'string.escape', next: '@pop' }, '@default': 'string.escape' } }],
+      [/'/, { token: 'string.quote', next: '@pop' }],
+      [/[^\\']+/, { cases: { '@eos': { token: 'string', next: '@pop' }, '@default': 'string' } }],
+      [/\\/, { cases: { '@eos': { token: 'string.escape', next: '@pop' }, '@default': 'string.escape' } }]
     ],
     stringTripleDouble: [
       [/"""/, { token: 'string.quote', next: '@pop' }],
@@ -377,22 +391,26 @@ export const enhancedPythonLanguage: any = {
     ],
 
     fstringDouble: [
-      [/\{\{/, 'string.escape'],
-      [/\}\}/, 'string.escape'],
+      [/\\$/, 'string.escape'],
+      [/\{\{/, { cases: { '@eos': { token: 'string.escape', next: '@pop' }, '@default': 'string.escape' } }],
+      [/\}\}/, { cases: { '@eos': { token: 'string.escape', next: '@pop' }, '@default': 'string.escape' } }],
       [/\{/, { token: 'keyword', next: '@fstringInterp' }],
       [/"/, { token: 'string.quote', next: '@pop' }],
-      [/@escapes/, 'string.escape'],
-      [/\\./, 'string.escape'],
-      [/[^\\"{]+/, 'string']
+      [/@escapes/, { cases: { '@eos': { token: 'string.escape', next: '@pop' }, '@default': 'string.escape' } }],
+      [/\\./, { cases: { '@eos': { token: 'string.escape', next: '@pop' }, '@default': 'string.escape' } }],
+      [/[^\\"{]+/, { cases: { '@eos': { token: 'string', next: '@pop' }, '@default': 'string' } }],
+      [/\\/, { cases: { '@eos': { token: 'string.escape', next: '@pop' }, '@default': 'string.escape' } }]
     ],
     fstringSingle: [
-      [/\{\{/, 'string.escape'],
-      [/\}\}/, 'string.escape'],
+      [/\\$/, 'string.escape'],
+      [/\{\{/, { cases: { '@eos': { token: 'string.escape', next: '@pop' }, '@default': 'string.escape' } }],
+      [/\}\}/, { cases: { '@eos': { token: 'string.escape', next: '@pop' }, '@default': 'string.escape' } }],
       [/\{/, { token: 'keyword', next: '@fstringInterp' }],
       [/'/, { token: 'string.quote', next: '@pop' }],
-      [/@escapes/, 'string.escape'],
-      [/\\./, 'string.escape'],
-      [/[^\\'{]+/, 'string']
+      [/@escapes/, { cases: { '@eos': { token: 'string.escape', next: '@pop' }, '@default': 'string.escape' } }],
+      [/\\./, { cases: { '@eos': { token: 'string.escape', next: '@pop' }, '@default': 'string.escape' } }],
+      [/[^\\'{]+/, { cases: { '@eos': { token: 'string', next: '@pop' }, '@default': 'string' } }],
+      [/\\/, { cases: { '@eos': { token: 'string.escape', next: '@pop' }, '@default': 'string.escape' } }]
     ],
     fstringTripleDouble: [
       [/"""/, { token: 'string.quote', next: '@pop' }],
@@ -416,6 +434,12 @@ export const enhancedPythonLanguage: any = {
     ],
     fstringInterp: [
       [/\}/, { token: 'keyword', next: '@pop' }],
+      [/\{/, { token: 'delimiter.curly', next: '@fstringBrace' }],
+      { include: 'root' }
+    ],
+    fstringBrace: [
+      [/\}/, { token: 'delimiter.curly', next: '@pop' }],
+      [/\{/, { token: 'delimiter.curly', next: '@fstringBrace' }],
       { include: 'root' }
     ]
   }
@@ -457,9 +481,13 @@ export const enhancedShellLanguage: any = {
   tokenizer: {
     root: [
       [/^#!.*$/, 'keyword.directive'],
-      [/(^|[ \t]+)(#[ \t]*(?:TODO|FIXME|NOTE|HACK|XXX).*)$/, ['white', 'comment.todo']],
+      [/(^|[ \t]+)(#.*?)(\b(?:TODO|FIXME|NOTE|HACK|XXX)\b)(.*)$/, ['white', 'comment', 'comment.todo', 'comment']],
       [/(^|[ \t]+)(#.*)$/, ['white', 'comment']],
       [/[ \t\r\n]+/, 'white'],
+
+      // Bash arithmetic command `(( ... ))` must match BEFORE heredoc `<<` so `(( 1 << n ))` is never a heredoc
+      [/\$\(\(/, { token: 'delimiter.parenthesis', next: '@arithSubst' }],
+      [/\(\(/, { token: 'delimiter.parenthesis', next: '@arithSubst' }],
 
       // Here-string `<<<` must match BEFORE heredoc `<<`
       [/<<</, 'operator'],
@@ -477,7 +505,6 @@ export const enhancedShellLanguage: any = {
       [/`/, { token: 'string.quote', next: '@backtick' }],
 
       // Substitutions & variables
-      [/\$\(\(/, { token: 'delimiter.parenthesis', next: '@arithSubst' }],
       [/\$\(/, { token: 'variable.language', next: '@cmdSubst' }],
       [/\$\{/, { token: 'variable.language', next: '@paramBrace' }],
       [/\$(?:\d+|[a-zA-Z_]\w*|[*@#?$!-])/, 'variable.language'],
@@ -515,6 +542,7 @@ export const enhancedShellLanguage: any = {
     ],
 
     dblString: [
+      [/\\$/, 'string.escape'],
       [/\\["\\$`]/, 'string.escape'],
       [/\\./, 'string'],
       [/\$\(\(/, { token: 'delimiter.parenthesis', next: '@arithSubst' }],

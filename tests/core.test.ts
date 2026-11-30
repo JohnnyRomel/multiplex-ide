@@ -402,14 +402,82 @@ describe('Enhanced Non-LSP C++, Python, and Shell Monarch Grammars', () => {
     expect(compiledSh.tokenPostfix).toBe('.shell')
     expect(compiledSh.tokenizer.root.length).toBeGreaterThan(10)
 
-    // Verify tricky .sh double-quote patterns NEVER leak string state onto subsequent lines!
-    const tokenizer = new MonarchTokenizer(null, null, 'shell', compiledSh, {
-      getValue: () => 20000,
-      onDidChangeConfiguration: () => ({ dispose() {} })
-    })
-    const scriptLines = [
+    // Verify tricky .sh double-quote & arithmetic patterns NEVER leak state onto subsequent lines!
+    const tokenizeLines = (langId: string, compiled: any, lines: string[]) => {
+      const tokenizer = new MonarchTokenizer(null, null, langId, compiled, {
+        getValue: () => 20000,
+        onDidChangeConfiguration: () => ({ dispose() {} })
+      })
+      let state = tokenizer.getInitialState()
+      const perLine: Array<Array<{ offset: number; type: string }>> = []
+      for (const line of lines) {
+        const res = tokenizer.tokenize(line, false, state)
+        state = res.endState
+        perLine.push(res.tokens)
+      }
+      tokenizer.dispose()
+      return perLine
+    }
+
+    // 1. C++ regression: `//` comments, `// TODO`, `/* ... */` block comments, incomplete `#include`,
+    //    unclosed quotes, and raw strings MUST NEVER bleed onto subsequent lines!
+    const cppTokens = tokenizeLines('cpp', compiledCpp, [
+      '#include <vector>',
+      '#include MY_MACRO_HEADER',
+      '#include ',
+      '// single line comment with NO blank line after it',
+      'int a = 1; // inline TODO: check me',
+      'int b = 2;',
+      '/* block comment with fooTODO and TODO',
+      ' * still inside block comment // with slashes and "quotes"',
+      ' ***/ int c = 3;',
+      'std::string unclosed = "oops forgot closing quote',
+      'int d = 4;',
+      'std::string lone = "',
+      'int e = 5;',
+      'const char* multi = "line1 \\',
+      'line2"; int f = 6;',
+      'const char* raw = R"delim(raw ) " text)delim"; int g = 7;'
+    ])
+    // Line after `#include ` must be clean root (`//` -> comment.cpp)
+    expect(cppTokens[3][0]?.type).toBe('comment.cpp')
+    // Line immediately after `//` comment MUST be code (`type.cpp`), NOT leaked `comment.cpp`!
+    expect(cppTokens[4][0]?.type).toBe('type.cpp')
+    expect(cppTokens[4].some((t) => t.type === 'comment.todo.cpp')).toBe(true)
+    // Line immediately after `// inline TODO` MUST also be code (`type.cpp`)!
+    expect(cppTokens[5][0]?.type).toBe('type.cpp')
+    // Inside `/* ... */`: `fooTODO` stays `comment.cpp`, standalone `TODO` is `comment.todo.cpp`
+    expect(cppTokens[6].some((t) => t.type === 'comment.todo.cpp')).toBe(true)
+    expect(cppTokens[7].every((t) => t.type === 'comment.cpp')).toBe(true)
+    // Code right after `***/` on line 8 MUST resume `type.cpp`!
+    expect(cppTokens[8].some((t) => t.type === 'type.cpp')).toBe(true)
+    // Code after unclosed `"..."` and lone `"` at EOL MUST resume `type.cpp`!
+    expect(cppTokens[10][0]?.type).toBe('type.cpp')
+    expect(cppTokens[12][0]?.type).toBe('type.cpp')
+    // Backslash-continued string DOES continue onto next line and closes cleanly before `int f = 6;`
+    expect(cppTokens[14][0]?.type).toBe('string.cpp')
+    expect(cppTokens[14].some((t) => t.type === 'type.cpp')).toBe(true)
+    // Raw string with delimiter closes cleanly before `int g = 7;`
+    expect(cppTokens[15].some((t) => t.type === 'type.cpp')).toBe(true)
+
+    // 2. Python regression: `#` comments, unclosed strings, and nested dicts inside f-strings
+    const pyTokens = tokenizeLines('python', compiledPy, [
+      '# comment with TODO inside',
+      'x = "unclosed string',
+      'def ok():',
+      '    s = f"{ {\'k\': 1} }" # trailing comment',
+      '    return s'
+    ])
+    expect(pyTokens[0].some((t) => t.type === 'comment.todo.python')).toBe(true)
+    expect(pyTokens[2][0]?.type).toBe('keyword.python')
+    expect(pyTokens[3].some((t) => t.type === 'comment.python')).toBe(true)
+    expect(pyTokens[4].some((t) => t.type === 'keyword.python')).toBe(true)
+
+    // 3. Shell regression: double quotes, escapes, nested `$()` / `${}`, `(( 1 << n ))`, comments, heredocs
+    const shTokens = tokenizeLines('shell', compiledSh, [
       '#!/usr/bin/env bash',
-      '  # indented comment with "unmatched quote and apostrophe don\'t break',
+      '  # indented comment with "unmatched quote and apostrophe don\'t break TODO',
+      '(( x = 1 << shift_bits ))',
       'MSG="hello \\"escaped\\" world"',
       'OUT="$(echo "nested double quotes" | grep "nested")"',
       'VAL="${MY_VAR:-"default value"}"',
@@ -417,18 +485,11 @@ describe('Enhanced Non-LSP C++, Python, and Shell Monarch Grammars', () => {
       '  unmatched "quote and \'apostrophe inside heredoc',
       'EOF',
       'echo "after_all_clean"'
-    ]
-    let state = tokenizer.getInitialState()
-    let lastTokens: Array<{ offset: number; type: string }> = []
-    for (const line of scriptLines) {
-      const res = tokenizer.tokenize(line, false, state)
-      state = res.endState
-      lastTokens = res.tokens
-    }
-    // Final line `echo "after_all_clean"` MUST start in root state with `echo` as `support.function.shell`!
-    expect(lastTokens[0]?.type).toBe('support.function.shell')
-    expect(lastTokens.some((t) => t.type === 'string.shell')).toBe(true)
-    tokenizer.dispose()
+    ])
+    const lastShTokens = shTokens[shTokens.length - 1]
+    expect(shTokens[1].some((t) => t.type === 'comment.todo.shell')).toBe(true)
+    expect(lastShTokens[0]?.type).toBe('support.function.shell')
+    expect(lastShTokens.some((t) => t.type === 'string.shell')).toBe(true)
   })
 })
 
