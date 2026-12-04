@@ -268,14 +268,17 @@ export const GlobalSearchPanel: React.FC = () => {
         style={{ backgroundColor: 'var(--st-editor)' }}
       >
         {searchDone?.errors && searchDone.errors.length > 0 && (
-          <div className="mb-2 rounded px-2.5 py-1.5 text-[12px]" style={{ backgroundColor: 'rgba(249,38,114,0.14)', color: 'var(--st-red)' }}>
-            {searchDone.errors.map((e) => `${envMap.get(e.envId)?.name || e.envId}: ${e.message}`).join(' · ')}
+          <div
+            className="mb-2 max-h-[110px] overflow-y-auto whitespace-pre-wrap break-words rounded px-2.5 py-1.5 text-[12px]"
+            style={{ backgroundColor: 'rgba(249,38,114,0.14)', color: 'var(--st-red)' }}
+          >
+            {searchDone.errors.map((e) => `${envMap.get(e.envId)?.name || e.envId}: ${e.message}`).join('\n')}
           </div>
         )}
 
         {grouped.length === 0 && !searchRunning ? (
           <div className="py-6 text-center font-sans text-[12.5px]" style={{ color: 'var(--st-text-dim)' }}>
-            Type a search pattern above and press Enter.
+            {searchDone ? 'No matches found.' : 'Type a search pattern above and press Enter.'}
           </div>
         ) : (
           grouped.map((g) => {

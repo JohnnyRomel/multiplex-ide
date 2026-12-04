@@ -25,7 +25,13 @@ import {
 import { UnifiedVfs, decodeTextBuffer } from '../src/main/fs/vfs'
 import { OpenSshSftpPool } from '../src/main/fs/sftpClient'
 import { TransferManager } from '../src/main/fs/transferManager'
-import { SearchManager, parseGrepLine, parseRgJsonLine, scoreQuickOpenCandidate } from '../src/main/search/searchManager'
+import {
+  SearchManager,
+  filterFatalSearchStderr,
+  parseGrepLine,
+  parseRgJsonLine,
+  scoreQuickOpenCandidate
+} from '../src/main/search/searchManager'
 import { enhancedCppLanguage, enhancedPythonLanguage, enhancedShellLanguage } from '../src/shared/syntaxGrammars'
 import {
   classifySymbolMatch,
@@ -252,6 +258,84 @@ describe('Search Parsers & End-to-End Local Search / Goto Files', () => {
 
     const files = await sm.listFiles(localEnv, searchDir)
     expect(files.map((f) => f.name).sort()).toEqual(['alpha.ts', 'beta.py'])
+  })
+
+  it('suppresses broken-symlink and permission-denied traversal warnings while preserving fatal search errors', async () => {
+    // Defense-in-depth stderr filter strips per-path rg/grep traversal noise only
+    const noisyStderr = [
+      'rg: /workspace/proj/conf: No such file or directory (os error 2)',
+      'rg: /workspace/backups/root-only: Permission denied (os error 13)',
+      'rg: /workspace/loop: Too many levels of symbolic links (os error 40)',
+      'grep: /workspace/missing: No such file or directory'
+    ].join('\n')
+    expect(filterFatalSearchStderr(noisyStderr)).toBe('')
+
+    // Fatal regex, missing root, and SSH auth errors MUST be preserved
+    expect(filterFatalSearchStderr('rg: regex parse error:\n    (?:[unclosed)\nerror: unclosed character class')).toContain(
+      'regex parse error'
+    )
+    expect(filterFatalSearchStderr('Directory not found: /no/such/root')).toBe('Directory not found: /no/such/root')
+    expect(filterFatalSearchStderr('Permission denied (publickey,keyboard-interactive).')).toContain(
+      'Permission denied (publickey'
+    )
+
+    // End-to-end search on a directory containing a broken symlink & symlink loop
+    const dirtyDir = path.join(tmpRoot, 'search_broken_links')
+    fs.mkdirSync(dirtyDir, { recursive: true })
+    fs.symlinkSync(path.join(tmpRoot, 'does_not_exist_target'), path.join(dirtyDir, 'broken_link'))
+    fs.symlinkSync(dirtyDir, path.join(dirtyDir, 'self_loop'))
+    const queryStr = '                     "Sample_Key_v1_0": {'
+    fs.writeFileSync(path.join(dirtyDir, 'config.json'), `{\n${queryStr}\n  }\n}\n`)
+
+    const ctl = new SshControlMaster(path.join(tmpRoot, 'ctl-broken'))
+    const collected: SearchMatch[] = []
+    let doneEvt: SearchDoneEvent | undefined
+    const sm = new SearchManager(ctl, {
+      onMatchBatch: (b) => collected.push(...b),
+      onDone: (d) => {
+        doneEvt = d
+      }
+    })
+    const localEnv: Environment = {
+      id: 'local',
+      kind: 'local',
+      name: 'Local',
+      defaultPath: dirtyDir,
+      color: '#66d9ef',
+      useTmux: false,
+      source: 'config',
+      status: 'connected'
+    }
+
+    await sm.startSearch(
+      {
+        searchId: 'broken-links-hit',
+        query: queryStr,
+        targets: [{ envId: 'local', rootPath: dirtyDir }]
+      },
+      () => localEnv
+    )
+    expect(collected.length).toBe(1)
+    expect(doneEvt?.errors).toEqual([])
+
+    // Invalid regex must still report a real fatal error
+    let regexDone: SearchDoneEvent | undefined
+    const smRegex = new SearchManager(ctl, {
+      onMatchBatch: () => {},
+      onDone: (d) => {
+        regexDone = d
+      }
+    })
+    await smRegex.startSearch(
+      {
+        searchId: 'broken-links-bad-regex',
+        query: '[unclosed',
+        isRegex: true,
+        targets: [{ envId: 'local', rootPath: dirtyDir }]
+      },
+      () => localEnv
+    )
+    expect(regexDone?.errors.length).toBeGreaterThan(0)
   })
 
   it('finds deep & symlinked C++ files like my_service_feature_handler.cpp when querying feature_handler.cpp', async () => {

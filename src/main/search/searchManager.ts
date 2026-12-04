@@ -156,6 +156,27 @@ export function scoreQuickOpenCandidate(file: QuickOpenFile, rawQuery: string): 
   return 400 + pathScore - file.relativePath.length * 0.2
 }
 
+const NON_FATAL_TRAVERSAL_STDERR_RE =
+  /^(?:rg|grep):\s+.+?:\s+(?:No such file or directory|Permission denied|Too many levels of symbolic links|File system loop detected|Is a directory|Not a directory|Operation not permitted|Input\/output error|No such device or address)\b/i
+
+/**
+ * Strips harmless per-file traversal warnings emitted by `rg`/`grep` when following symlinks (`-L`)
+ * across workspaces containing broken symlinks (`os error 2`), permission-restricted backups (`os error 13`),
+ * or symlink loops (`os error 40`), while preserving real fatal errors (invalid regex syntax, missing root
+ * directory, SSH connection/auth failures).
+ */
+export function filterFatalSearchStderr(stderr: string): string {
+  const kept = stderr
+    .split(/\r?\n/)
+    .filter((line) => {
+      const trimmed = line.trim()
+      if (!trimmed) return false
+      if (NON_FATAL_TRAVERSAL_STDERR_RE.test(trimmed)) return false
+      return true
+    })
+  return kept.join('\n').trim()
+}
+
 export function parseRgJsonLine(
   line: string,
   searchId: string,
@@ -411,9 +432,12 @@ export class SearchManager {
   }
 
   private buildRgArgs(req: SearchRequest, rootPath: string): string[] {
-    // Include -L (--follow) so symlinked workspaces (e.g. ~/workspace -> /data/...) are searched!
+    // Include -L (--follow) so symlinked workspaces are searched, and --no-messages so broken symlinks
+    // (os error 2) or permission-restricted dirs (os error 13) never flood stderr (real fatal errors
+    // such as invalid regex syntax are still emitted by ripgrep).
     const args = [
       '-L',
+      '--no-messages',
       '--json',
       '--line-number',
       '--column',
@@ -480,7 +504,7 @@ export class SearchManager {
 
     const rgArgs = this.buildRgArgs(req, rootPath).map(shellQuote).join(' ')
     const grepExcludes = DEFAULT_EXCLUDE_DIRS.map((d) => `--exclude-dir=${shellQuote(d)}`).join(' ')
-    const grepFlags = ['-rnI', grepExcludes]
+    const grepFlags = ['-rnIs', grepExcludes]
     if (!req.isRegex) grepFlags.push('-F')
     if (!req.isCaseSensitive) grepFlags.push('-i')
     if (req.wholeWord) grepFlags.push('-w')
@@ -526,7 +550,9 @@ export class SearchManager {
       })
 
       child.stderr.on('data', (chunk: Buffer) => {
-        stderr += chunk.toString()
+        if (stderr.length < 32 * 1024) {
+          stderr += chunk.toString()
+        }
       })
 
       child.on('error', (err) => {
@@ -539,8 +565,11 @@ export class SearchManager {
         procs.delete(child)
         if (code === 0 || code === 1 || code === null) {
           resolve()
-        } else if (stderr.trim()) {
-          reject(new Error(stderr.trim()))
+          return
+        }
+        const fatalErr = filterFatalSearchStderr(stderr)
+        if (fatalErr) {
+          reject(new Error(fatalErr))
         } else {
           resolve()
         }
@@ -556,7 +585,7 @@ export class SearchManager {
     procs: Set<ChildProcess>,
     onMatches: (matches: SearchMatch[]) => void
   ): Promise<boolean> {
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       let child: ChildProcess
       try {
         child = factory()
@@ -566,6 +595,7 @@ export class SearchManager {
       }
       procs.add(child)
       let buf = ''
+      let stderr = ''
       let spawnFailed = false
 
       child.stdout?.on('data', (chunk: Buffer) => {
@@ -576,6 +606,12 @@ export class SearchManager {
           buf = buf.slice(idx + 1)
           const parsed = parseRgJsonLine(line, searchId, envId, rootPath)
           if (parsed.length > 0) onMatches(parsed)
+        }
+      })
+
+      child.stderr?.on('data', (chunk: Buffer) => {
+        if (stderr.length < 32 * 1024) {
+          stderr += chunk.toString()
         }
       })
 
@@ -592,7 +628,18 @@ export class SearchManager {
         }
         procs.delete(child)
         if (spawnFailed) return
-        resolve(code !== 127)
+        if (code === 127) {
+          resolve(false)
+          return
+        }
+        if (code !== 0 && code !== 1 && code !== null) {
+          const fatalErr = filterFatalSearchStderr(stderr)
+          if (fatalErr) {
+            reject(new Error(fatalErr))
+            return
+          }
+        }
+        resolve(true)
       })
     })
   }
@@ -604,7 +651,7 @@ export class SearchManager {
     onMatches: (matches: SearchMatch[]) => void
   ): Promise<void> {
     return new Promise((resolve) => {
-      const args = ['-rnI', ...DEFAULT_EXCLUDE_DIRS.map((d) => `--exclude-dir=${d}`)]
+      const args = ['-rnIs', ...DEFAULT_EXCLUDE_DIRS.map((d) => `--exclude-dir=${d}`)]
       if (!req.isRegex) args.push('-F')
       if (!req.isCaseSensitive) args.push('-i')
       if (req.wholeWord) args.push('-w')
@@ -690,8 +737,8 @@ export class SearchManager {
     // 2. Fallback generator (--no-ignore-vcs): catches gitignored / generated / submodule files if primary returns empty!
     // 3. Subsequence fallback: catches compact abbreviations like "tmfh.cpp"
     const subseqRegex = tokens.length > 0 && query.trim().length <= 32 ? buildSubsequenceRegex(query) : ''
-    const listGenerator = `if command -v rg >/dev/null 2>&1; then rg --files -L --hidden --max-depth 20 ${rgGlobs} ${shellQuote(rootPath)} 2>/dev/null; else find -L ${shellQuote(rootPath)} -maxdepth 16 \\( ${findPrunes} \\) -prune -o -type f -print 2>/dev/null; fi`
-    const listNoIgnoreGenerator = `if command -v rg >/dev/null 2>&1; then rg --files -L --hidden --no-ignore-vcs --max-depth 20 ${rgGlobs} ${rgBinArtifactGlobs} ${shellQuote(rootPath)} 2>/dev/null; fi`
+    const listGenerator = `if command -v rg >/dev/null 2>&1; then rg --files -L --no-messages --hidden --max-depth 20 ${rgGlobs} ${shellQuote(rootPath)} 2>/dev/null; else find -L ${shellQuote(rootPath)} -maxdepth 16 \\( ${findPrunes} \\) -prune -o -type f -print 2>/dev/null; fi`
+    const listNoIgnoreGenerator = `if command -v rg >/dev/null 2>&1; then rg --files -L --no-messages --hidden --no-ignore-vcs --max-depth 20 ${rgGlobs} ${rgBinArtifactGlobs} ${shellQuote(rootPath)} 2>/dev/null; fi`
 
     const fullScript =
       tokens.length === 0
@@ -838,6 +885,7 @@ export class SearchManager {
       if (env.kind === 'local' && rgBinary) {
         const args = [
           '--json',
+          '--no-messages',
           '-F',
           '-w',
           '-L',
@@ -861,8 +909,8 @@ export class SearchManager {
           `${REMOTE_PATH_EXPORT} ` +
           `if [ ! -d ${shellQuote(rootPath)} ]; then exit 0; fi; ` +
           `if command -v rg >/dev/null 2>&1; then ` +
-          `rg --json -F -w -L --max-count 15 --max-filesize 2M ${rgExcludes} ${rgLangs} -- ${shellQuote(symbol)} ${shellQuote(rootPath)} 2>/dev/null; ` +
-          `else grep -rnIwF -m 15 ${grepExcludes} ${grepIncludes} -- ${shellQuote(symbol)} ${shellQuote(rootPath)} 2>/dev/null | head -n ${maxResults}; fi`
+          `rg --json --no-messages -F -w -L --max-count 15 --max-filesize 2M ${rgExcludes} ${rgLangs} -- ${shellQuote(symbol)} ${shellQuote(rootPath)} 2>/dev/null; ` +
+          `else grep -rnIswF -m 15 ${grepExcludes} ${grepIncludes} -- ${shellQuote(symbol)} ${shellQuote(rootPath)} 2>/dev/null | head -n ${maxResults}; fi`
 
         if (env.kind === 'local') {
           child = spawn('/bin/zsh', ['-c', script], { stdio: ['ignore', 'pipe', 'ignore'], detached: true })
